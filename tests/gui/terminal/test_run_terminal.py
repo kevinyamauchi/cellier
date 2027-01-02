@@ -8,6 +8,7 @@ import signal
 import struct
 import termios
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -37,10 +38,16 @@ def start():
         terminal.close()
 
 
+def _shows_data(terminal: OuterTerminal) -> bool:
+    """Whether the last picture is more than an empty canvas."""
+    last = terminal.pictures[-1:]
+    return bool(last) and len(zlib.compress(last[0][2], 1)) > 20_000
+
+
 def _opened(terminal: OuterTerminal) -> bytes:
-    picture = terminal.settle()
-    assert picture is not None, terminal.text[-2000:]
-    return picture
+    # A slow machine shows an empty canvas for a while.
+    assert wait(lambda: _shows_data(terminal), 20), terminal.text[-2000:]
+    return terminal.settle()
 
 
 def _modes(text: str) -> str:
@@ -74,6 +81,15 @@ def _next(terminal: OuterTerminal, action) -> bytes:
     return terminal.settle()
 
 
+def _switch(terminal: OuterTerminal, to: str) -> bytes:
+    """Press the key for the other view; return its settled picture."""
+    at, other = len(terminal.text), "3D" if to == "2D" else "2D"
+    _next(terminal, lambda: terminal.type("d"))
+    # On a slow machine that was a late picture of the view before.
+    assert wait(lambda: f"Switch to {other}" in terminal.text[at:])
+    return terminal.settle()
+
+
 def _cells(terminal: OuterTerminal) -> tuple[float, float]:
     """The columns and rows of the last picture: its own size, if not told."""
     _, keys, data = terminal.pictures[-1]
@@ -90,11 +106,11 @@ def test_a_viewer_opens_moves_and_closes(start, options):
     first = _opened(terminal)
     if not options:
         assert len(np.unique(np.frombuffer(first, np.uint8))) > 50
-    in_3d = _next(terminal, lambda: terminal.type("d"))
+    in_3d = _switch(terminal, to="3D")
     assert in_3d != first
     points = [(20 + i, 10) for i in range(15)]
     assert _next(terminal, lambda: terminal.drag(points)) != in_3d
-    _next(terminal, lambda: terminal.type("d"))
+    _switch(terminal, to="2D")
 
     def click_the_slider():
         # The rows from below: the bar, the 2D/3D button, the slider.
@@ -201,14 +217,20 @@ def test_the_last_answers_are_not_left_for_the_shell(start):
 def test_a_closed_viewer_can_be_shown_again(start):
     terminal = start("twice")
     _opened(terminal)
-    terminal.type("q")
-    assert wait(lambda: terminal.raw.count(b"\x1b[?1049h") == 2)
-    _next(terminal, lambda: None)
+    _next(terminal, lambda: terminal.type("q"))
+    assert terminal.raw.count(b"\x1b[?1049h") == 2
     _next(terminal, lambda: terminal.type("d"))
     terminal.type("q")
     code, printed = _ended(terminal)
     assert code == 0
     assert "CLOSED AGAIN z=3" in printed
+
+
+def test_tmux_out_of_reach_is_named_though_it_answers_late(start):
+    terminal = start(name="tmux 3.6")
+    terminal.colors_after = 3.4
+    terminal.finish(20)
+    assert "the machine that you came from" in " ".join(terminal.text.split())
 
 
 def test_a_closed_viewer_is_freed(start):

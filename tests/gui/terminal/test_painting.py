@@ -11,7 +11,7 @@ from scipy.ndimage import binary_dilation, label
 
 from tests.gui import _painted_stroke
 from tests.gui._painted_stroke import RATIO, SHAPE, SIZE, STROKE, expected
-from tests.gui.terminal._program import OuterTerminal, python
+from tests.gui.terminal._program import OuterTerminal, python, wait
 
 ROWS, COLUMNS, CELL = 30, 100, (10, 20)
 
@@ -23,8 +23,14 @@ def test_a_stroke_paints_the_stored_voxels(tmp_path):
     try:
         assert terminal.settle() is not None, terminal.text[-2000:]
         points = [(x * RATIO / CELL[0], y * RATIO / CELL[1]) for x, y in STROKE]
-        # Slower than the frames, or moves between two of them become one.
-        terminal.drag(points, pause=0.045)
+        # Slower than the frames, or moves between two of them become one.  A
+        # machine without a GPU takes longer for a frame than the pause.
+        for at, point in enumerate(points):
+            count = len(terminal.pictures)
+            terminal.mouse(32 if at else 0, *point)
+            time.sleep(0.045)
+            wait(lambda count=count: len(terminal.pictures) > count, 0.5)
+        terminal.mouse(0, *points[-1], press=False)
         time.sleep(0.3)
         # Hovering after the stroke paints nothing.
         for column in range(20, 60, 4):

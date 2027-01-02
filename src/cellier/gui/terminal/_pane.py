@@ -2,7 +2,8 @@
 
 The pane's side is the ``cellier-pane`` command (``cellier_pane``).  It offers
 its terminal in a file, and a viewer takes it with a second file, which only one
-can make.  While that file is there the pane is the viewer's.
+can make.  While that file is there the pane is the viewer's.  To give it back
+the viewer renames that file, which tells the pane that somebody was there.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import json
 import os
 import sys
 import time
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import cellier_pane
@@ -44,7 +46,10 @@ class LentPane:
 
     def release(self) -> None:
         """Give it back.  Safe to call more than once."""
-        self._claim.unlink(missing_ok=True)
+        # Not removed: a viewer that is refused is gone again before the pane has
+        # looked, and it would wait on.
+        with suppress(FileNotFoundError):  # the pane has ended
+            self._claim.rename(self._claim.with_suffix(".done"))
 
 
 def claim_pane(split: Direction = "right") -> LentPane:
@@ -102,7 +107,11 @@ def _take_free() -> LentPane | None:
         if not cellier_pane.is_alive(int(path.stem)):
             path.unlink(missing_ok=True)
             path.with_suffix(".viewer").unlink(missing_ok=True)
-        elif not path.with_suffix(".viewer").exists():
+            path.with_suffix(".done").unlink(missing_ok=True)
+        # In this order, as the first becomes the second.
+        elif not (
+            path.with_suffix(".viewer").exists() or path.with_suffix(".done").exists()
+        ):
             found.append(path)
     for path in sorted(found, key=_age):
         claim = path.with_suffix(".viewer")

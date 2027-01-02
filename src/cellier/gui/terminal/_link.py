@@ -44,7 +44,8 @@ MOST_ON_THEIR_WAY = 3
 NUMBERS_PER_CANVAS = MOST_ON_THEIR_WAY + 1
 
 #: How long the terminal may take to answer the first questions, over ssh too.
-ASK_TIMEOUT_S = 3.0
+#: Longer than tmux 3.6 waits for a color, which is up to 3.5 s.
+ASK_TIMEOUT_S = 4.0
 #: A terminal that takes nothing for this long is gone.
 WRITE_TIMEOUT_S = 10.0
 
@@ -58,13 +59,16 @@ _COLOR = re.compile(
 # 1 and 2 are on and off; 0 is a mode that the terminal does not know.
 _MOUSE_IN_PIXELS = re.compile(r"\x1b\[\?1016;[12]\$y")
 _LAST_ANSWER = re.compile(r"\x1b\[\?[\d;]*c")
-# The sixteen colors, the text and the background, the name, the size of a
-# cell, the mouse in pixels, and one that every terminal answers.
+# The name, the size of a cell, the mouse in pixels, the colors of the text and
+# the background, the sixteen colors, and one that every terminal answers.
+# tmux 3.6 asks the terminal around it for the sixteen, and holds back what was
+# asked after them.  So all that has to be known comes before.
 _QUESTION_TEXT = (
-    "".join(f"\x1b]4;{number};?\x1b\\" for number in range(16))
-    + "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[>0q"
+    "\x1b[>0q"
     + ASK_CELL
-    + "\x1b[?1016$p\x1b[c"
+    + "\x1b[?1016$p\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+    + "".join(f"\x1b]4;{number};?\x1b\\" for number in range(16))
+    + "\x1b[c"
 )
 
 

@@ -9,6 +9,10 @@ active pane.  A picture therefore asks for no answer, and a one-pixel question
 follows it.  Its answer is always the same bytes: `TmuxPane.route` makes tmux
 take them for a key of its own, bound to "send this to the viewer's pane".
 
+An answer can reach tmux in two pieces, and it types the first at once unless
+that is a key too.  So the beginnings of an answer are also keys, bound to
+nothing, and make tmux wait for the rest.
+
 Those keys are set in the tmux server and outlive a killed viewer.  Each viewer
 notes them in tmux with its process id, and the next one removes what dead ones
 left.
@@ -26,6 +30,8 @@ LIMIT = 900_000
 #: tmux has 1000 keys for users.  The low ones may be taken by the user.
 _SLOTS = range(100, 1000)
 _NOTE = "@cellier-"
+#: Keys that go into one tmux command, whose length tmux limits to 16 kB.
+_AT_ONCE = 60
 
 PLACEHOLDER = "\U0010eeee"
 #: Kitty's marks for rows and columns, the first 200, as ranges of code points.
@@ -81,8 +87,8 @@ class TmuxPane:
 
     def __init__(self, socket: str, pane: str) -> None:
         self.socket, self.pane = socket, pane
-        #: Key slot -> the number whose answer it stands for.
-        self._keys: dict[int, int] = {}
+        #: Key slot -> what it stands for: an answer, or the beginning of one.
+        self._keys: dict[int, str] = {}
         self._note = f"{_NOTE}{os.getpid()}-{pane.lstrip('%')}"
         self._passthrough = ""
 
@@ -116,6 +122,14 @@ class TmuxPane:
             raise RuntimeError(f"tmux {args[0]}: {done.stderr.strip()}")
         return done.stdout.strip("\n")
 
+    def _run_all(self, commands: list[list[str]], check: bool = True) -> None:
+        """Run many tmux commands in few calls."""
+        for start in range(0, len(commands), _AT_ONCE):
+            words: list[str] = []
+            for command in commands[start : start + _AT_ONCE]:
+                words += [*command, ";"]
+            self.run(*words[:-1], check=check)
+
     # -- numbers -----------------------------------------------------------------
 
     def number(self, canvas: int, at: int) -> int:
@@ -145,31 +159,52 @@ class TmuxPane:
         taken = re.findall(r"^user-keys\[(\d+)\]", self._user_keys(), re.M)
         busy = {int(slot) for slot in taken} | set(self._keys)
         free = (slot for slot in _SLOTS if slot not in busy)
+        answers = [_answer(number) for number in numbers]
+        known = set(self._keys.values())
         new = {}
-        for number in numbers:
+        # Each text once, in order: the answers begin alike.
+        for text in dict.fromkeys([*answers, *_beginnings(answers)]):
+            if text in known:
+                continue
             slot = next(free, None)
             if slot is None:
                 raise RuntimeError("tmux has no free user-keys for the viewer.")
-            new[slot] = number
+            new[slot] = text
         # The note first: a key that no note names would stay for ever.
         self._keys |= new
         self._write_note()
-        for slot, number in new.items():
-            answer = f"\x1b_Gi={number};OK\x1b\\"
-            send = ["send-keys", "-t", self.pane, "-H"]
-            send += [f"{byte:02x}" for byte in answer.encode()]
-            # Also in the prefix table, and staying there.  Otherwise an answer
-            # that comes between the prefix and the next key cancels the prefix.
-            stay = ["\\;", "switch-client", "-T", "prefix"]
-            self.run(
-                *("set-option", "-s", f"user-keys[{slot}]", answer, ";"),
-                *("bind-key", "-n", f"User{slot}", *send, ";"),
-                *("bind-key", "-T", "prefix", f"User{slot}", *send, *stay),
-            )
+        commands = []
+        for slot, text in new.items():
+            # A semicolon at the end would end the command.
+            value = f"{text[:-1]}\\;" if text.endswith(";") else text
+            commands.append(["set-option", "-s", f"user-keys[{slot}]", value])
+            if text in answers:
+                send = ["send-keys", "-t", self.pane, "-H"]
+                send += [f"{byte:02x}" for byte in text.encode()]
+                # Also in the prefix table, and staying there.  Otherwise an
+                # answer that comes between the prefix and the next key cancels
+                # the prefix.
+                stay = ["\\;", "switch-client", "-T", "prefix"]
+                commands.append(["bind-key", "-n", f"User{slot}", *send])
+                commands.append(
+                    ["bind-key", "-T", "prefix", f"User{slot}", *send, *stay]
+                )
+            elif text == _ALT_UNDERSCORE:
+                # The user can press this one; tmux passes it on after its
+                # `escape-time`.
+                commands.append(["bind-key", "-n", f"User{slot}", "send-keys", "M-_"])
+        self._run_all(commands)
 
     def unroute(self, numbers: list[int]) -> None:
         """Forget the keys for *numbers*."""
-        gone = [slot for slot, number in self._keys.items() if number in numbers]
+        answers = [_answer(number) for number in numbers]
+        left = [
+            text
+            for text in self._keys.values()
+            if text.endswith("\x1b\\") and text not in answers
+        ]
+        needed = {*left, *_beginnings(left)}
+        gone = [slot for slot, text in self._keys.items() if text not in needed]
         _remove_keys(self, gone)
         for slot in gone:
             del self._keys[slot]
@@ -244,14 +279,29 @@ def placeholder_cells(row: int, width: int) -> str:
     return first + PLACEHOLDER * (width - 1)
 
 
+_ALT_UNDERSCORE = "\x1b_"
+
+
+def _answer(number: int) -> str:
+    """What the terminal answers to the question with *number*."""
+    return f"{_ALT_UNDERSCORE}Gi={number};OK\x1b\\"
+
+
+def _beginnings(answers: list[str]) -> list[str]:
+    """What of *answers* may arrive alone; for one byte tmux waits by itself."""
+    return [text[:end] for text in answers for end in range(2, len(text))]
+
+
 def _remove_keys(tmux: TmuxPane, slots) -> None:
+    commands = []
     for slot in slots:
-        for args in (
-            ("set-option", "-su", f"user-keys[{slot}]"),
-            ("unbind-key", "-n", f"User{slot}"),
-            ("unbind-key", "-T", "prefix", f"User{slot}"),
-        ):
-            tmux.run(*args, check=False)
+        # Quiet, as the first that fails would end the call.
+        commands += [
+            ["set-option", "-suq", f"user-keys[{slot}]"],
+            ["unbind-key", "-nq", f"User{slot}"],
+            ["unbind-key", "-q", "-T", "prefix", f"User{slot}"],
+        ]
+    tmux._run_all(commands, check=False)
 
 
 def remove_left_over(tmux: TmuxPane) -> int:

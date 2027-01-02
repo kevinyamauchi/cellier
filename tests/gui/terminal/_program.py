@@ -62,6 +62,9 @@ class OuterTerminal:
         self.raw = b""
         #: Seconds that an answer to a picture takes.
         self.delay = 0.0
+        #: Seconds that it holds back what was asked after a color, as tmux 3.6
+        #: does inside a terminal that tells none.  None tells the colors.
+        self.colors_after: float | None = None
         #: (time, keys, data) of every picture that was shown.
         self.pictures: list[tuple[float, dict, bytes]] = []
         self.broken: list[str] = []
@@ -137,6 +140,11 @@ class OuterTerminal:
             start = re.search(rb"\x1b(_|\[[0-9;?>]*|P[tmux;]*)?\Z", data[-16:])
             cut = len(data) - len(start[0]) if start else len(data)
         data, self._rest = data[:cut], data[cut:]
+        colors = re.findall(rb"\x1b\]4;(\d+);\?", data)
+        if colors and self.colors_after is None:
+            told = "\x1b]4;{};rgb:8080/8080/8080\x1b\\"
+            self.type("".join(told.format(int(number)) for number in colors))
+        first = data.find(b"\x1b]4;") if self.colors_after is not None else -1
         for question, answer in (
             (b"\x1b[>0q", f"\x1bP>|{self.name}\x1b\\"),
             (b"\x1b[>q", f"\x1bP>|{self.name}\x1b\\"),  # how tmux asks
@@ -147,12 +155,18 @@ class OuterTerminal:
             (b"\x1b[16t", f"\x1b[6;{self.cell[1]};{self.cell[0]}t"),
         ):
             if question in data:
-                self.type(answer)
+                self._say(answer, late=0 <= first < data.find(question))
         for match in _COMMAND.finditer(data):
             keys = dict(key.split("=") for key in match[1].decode().split(",") if key)
             self._take(keys, match[2] or b"")
         if b"\x1b[c" in data:
-            self.type("\x1b[?62;22c")
+            self._say("\x1b[?62;22c", late=0 <= first < data.find(b"\x1b[c"))
+
+    def _say(self, answer: str, late: bool) -> None:
+        if late:
+            threading.Timer(self.colors_after, self.type, [answer]).start()
+        else:
+            self.type(answer)
 
     def _take(self, keys: dict, payload: bytes) -> None:
         if self._open is not None:

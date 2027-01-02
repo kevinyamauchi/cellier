@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -47,7 +48,9 @@ def _quit(server: Tmux) -> None:
 
 def _says(server: Tmux, words: str) -> bool:
     # The pane wraps long lines.
-    return wait(lambda: words in "".join(server.screen().split()), 15)
+    says = wait(lambda: words in "".join(server.screen().split()), 15)
+    assert says, server.screen()[-2000:]
+    return says
 
 
 def test_the_cells_of_a_picture():
@@ -130,6 +133,39 @@ def test_the_last_answers_are_not_typed_at_the_shell(tmux):
 
 
 @needs_tmux
+def test_an_answer_in_two_pieces_is_not_typed(tmux):
+    server = tmux()
+    outer = server.attach()
+    _open(server)
+    # The pane that has the keyboard shows everything that is typed into it.
+    count = len(outer.pictures)
+    other = server("split-window", "-P", "-F", "#{pane_id}", "cat -v")
+    # Nothing may be on its way, whose answer could come between the pieces: not
+    # the picture of the new size, nor any that an answer of this test asks for.
+    assert wait(lambda: len(outer.pictures) > count)
+    outer.settle()
+    count = len(outer.pictures)
+    # How long tmux waits for the rest: here the pieces are sent one by one, on a
+    # machine that may be busy.
+    server("set", "-s", "escape-time", "5000")
+    keys = server("show-options", "-s", "user-keys")
+    # The first is that of the viewer's first question, which it has forgotten.
+    number = re.findall(r"Gi=(\d+);OK", keys)[0]
+    answer = f"\x1b_Gi={number};OK\x1b\\"
+    for end in range(1, len(answer)):
+        outer.type(answer[:end])
+        time.sleep(0.01)
+        outer.type(answer[end:])
+        time.sleep(0.03)
+        assert server.screen(other) == "", f"cut after {answer[:end]!r}"
+    assert len(outer.pictures) == count
+    # Alt and an underscore begin like an answer, and are typed.
+    server("set", "-s", "escape-time", "50")
+    outer.type("\x1b_")
+    assert wait(lambda: server.screen(other) == "^[_")
+
+
+@needs_tmux
 def test_a_hidden_pane_gets_its_picture_when_it_is_seen(tmux):
     server = tmux()
     outer = server.attach()
@@ -174,6 +210,7 @@ def test_where_it_cannot_work_it_says_so(tmux):
     server.start()
     assert _says(server, "terminal-features")
     # Reached over ssh, the program has no way to this tmux.
+    server.outer.colors_after = 0
     server("send-keys", "-t", server.pane, "clear; unset TMUX", "Enter")
     server.start()
     assert _says(server, "themachinethatyoucamefrom")

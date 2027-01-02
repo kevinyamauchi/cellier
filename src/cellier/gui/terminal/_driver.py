@@ -35,7 +35,7 @@ class TerminalDriver(LinuxDriver):
     handlers, which at an IPython prompt are the prompt's.  Owning the input
     loop also gives a place to take out the answers to pictures.
 
-    It uses private parts of Textual, which is why its version is pinned.
+    It uses private parts of Textual, so a new version of it may break this.
     """
 
     def __init__(

@@ -6,13 +6,15 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
+import cellier_pane
 from cellier.convenience import Layout, Viewer, show_terminal
 from cellier.gui.terminal import CannotSplit, _pane, _split, open_split
 from cellier.scene.dims import spatial_axes
-from tests.gui.terminal._program import OuterTerminal, wait
+from tests.gui.terminal._program import OuterTerminal, python, wait
 
 
 @pytest.fixture
@@ -108,6 +110,8 @@ def test_an_offer_of_a_dead_process_is_removed(monkeypatch, tmp_path):
     assert (pane.device, pane.tmux.pane) == ("/dev/ttys9", "%3")
     assert _pane._take_free() is None, "taken twice"
     pane.release()
+    assert _pane._take_free() is None, "taken before its pane has noticed"
+    mine.with_suffix(".done").unlink()
     assert _pane._take_free() is not None
 
 
@@ -119,3 +123,26 @@ def test_it_needs_a_loop():
     other = Viewer(axes, displayed_axes=("y", "x"), gui="offscreen")
     with pytest.raises(ValueError, match="offscreen"):
         show_terminal(other, Layout.single(object()))
+
+
+@pytest.mark.parametrize("once", [True, False])
+def test_a_pane_notices_a_viewer_that_leaves_at_once(tmp_path, monkeypatch, once):
+    # Between two looks of the pane, as a viewer that refuses its terminal does.
+    monkeypatch.setenv(cellier_pane.FOLDER_VARIABLE, str(tmp_path))
+    argv = python(Path(cellier_pane.__file__), *(["--once"] if once else []))
+    terminal = OuterTerminal(argv)
+    try:
+        for count in range(1, 2 if once else 4):
+            assert wait(lambda n=count: terminal.text.count("waits for a viewer") == n)
+            # The offer is made before the pane says that it waits.
+            pane = _pane._take_free()
+            pane.release()
+            pane.release()
+        if once:
+            assert terminal.finish(5) == 0
+            assert not list(tmp_path.iterdir())
+        else:
+            assert wait(lambda: terminal.text.count("waits for a viewer") == 4)
+            assert terminal.process.poll() is None
+    finally:
+        terminal.close()

@@ -124,8 +124,9 @@ async def test_shared_memory_is_always_exact_and_keeps_its_number():
 
 async def test_as_text_a_change_has_few_colors_and_then_all():
     shown = Shown(GHOSTTY_OVER_SSH).attach()
-    await until(lambda: len(shown.terminal.received) == 1)
-    first = shown.terminal.last
+    # The exact one may be there already, where the machine is busy.
+    await until(lambda: shown.terminal.received)
+    first = shown.terminal.received[0][1]
     assert len(np.unique(first.reshape(-1, 4), axis=0)) <= 64
     assert np.abs(first.astype(int) - shown.frame).mean() < 20
 

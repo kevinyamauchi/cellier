@@ -1,8 +1,10 @@
 """The program that `test_run_terminal.py` runs: a small image in a viewer."""
 
+import asyncio
 import gc
 import os
 import sys
+import time
 import weakref
 
 import numpy as np
@@ -10,6 +12,7 @@ import numpy as np
 from cellier.convenience import Layout, Viewer, axis_values_from_viewer, run_terminal
 from cellier.convenience.gui import build_canvas_widget
 from cellier.data.image import ImageMemoryStore
+from cellier.gui.terminal._loop import viewer_loop
 from cellier.scene.dims import spatial_axes
 from cellier.visuals import InMemoryImageSingleAppearance
 
@@ -55,5 +58,14 @@ if mode == "freed":
     }
     viewer.controller.close()
     del viewer, center, layout, store
-    gc.collect()
-    print("ALIVE", [name for name, ref in watched.items() if ref() is not None])
+
+    def alive() -> list[str]:
+        gc.collect()
+        return [name for name, ref in watched.items() if ref() is not None]
+
+    # Closing cancels what waits, and asyncio keeps that until its loop runs
+    # again, as it does for the next viewer.
+    end = time.monotonic() + 5
+    while alive() and time.monotonic() < end:
+        viewer_loop().run_until_complete(asyncio.sleep(0.1))
+    print("ALIVE", alive())

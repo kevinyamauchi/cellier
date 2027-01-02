@@ -90,9 +90,11 @@ def _tmux_pane(device: str) -> list[str] | None:
     return [socket, pane] if done.stdout.strip() == device else None
 
 
-def _wait_for_viewer(claim: Path) -> bool:
+def _wait_for_viewer(claim: Path, done: Path) -> bool:
     """Wait until a viewer came and went; return whether it ended by itself."""
     while not claim.exists():
+        if done.exists():  # it was here for less than a poll
+            return True
         time.sleep(POLL_S)
     while True:
         try:
@@ -117,8 +119,10 @@ def lend(*, once: bool = False) -> None:
     saved = termios.tcgetattr(0)
     offer = folder() / f"{os.getpid()}.json"
     claim, draft = offer.with_suffix(".viewer"), offer.with_suffix(".new")
+    done = offer.with_suffix(".done")
     tmux = _tmux_pane(device)
-    claim.unlink(missing_ok=True)  # of an earlier process with this number
+    for path in (claim, done):  # of an earlier process with this number
+        path.unlink(missing_ok=True)
     draft.write_text(json.dumps({"device": device, "tmux": tmux}))
     draft.rename(offer)
     for number in (signal.SIGHUP, signal.SIGTERM):
@@ -126,7 +130,7 @@ def lend(*, once: bool = False) -> None:
     try:
         while True:
             print(_WAITING, flush=True)
-            ended = _wait_for_viewer(claim)
+            ended = _wait_for_viewer(claim, done)
             if once:
                 offer.unlink(missing_ok=True)  # before another viewer takes it
             if not ended:
@@ -139,11 +143,13 @@ def lend(*, once: bool = False) -> None:
                 termios.tcsetattr(0, termios.TCSAFLUSH, saved)
             if once:
                 break
+            done.unlink(missing_ok=True)  # now the next one may come
     except KeyboardInterrupt:
         print()
     finally:
         offer.unlink(missing_ok=True)
         claim.unlink(missing_ok=True)
+        done.unlink(missing_ok=True)
 
 
 def _take_back_keys(socket: str, pane: str) -> None:
