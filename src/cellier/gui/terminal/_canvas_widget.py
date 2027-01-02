@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from rich.segment import Segment
 from rich.style import Style
-from textual._compositor import ChopsUpdate, LayoutUpdate
+from textual.errors import NoWidget
 from textual.strip import Strip
 from textual.widget import Widget
 
@@ -15,6 +15,8 @@ from cellier.gui.terminal._canvas import Place
 from cellier.gui.terminal._tmux import placeholder_cells
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from textual import events
     from textual.timer import Timer
 
@@ -32,6 +34,11 @@ _HOLES = re.compile(_HOLE + "+")
 REPAINT_AFTER_S = 0.3
 #: rendercanvas's number for each of Textual's mouse buttons.
 _BUTTONS = {1: 1, 2: 3, 3: 2}
+
+
+def has_holes(text: str) -> bool:
+    """Whether *text* paints cells of a picture above the text."""
+    return _HOLE in text
 
 
 def skip_holes(text: str) -> str:
@@ -57,6 +64,7 @@ class CanvasWidget(Widget, can_focus=True):
         # Kept here: the canvas may still write when this has left the app.
         self._viewer_app: ViewerApp | None = None
         self._shown_at: Place | None = None
+        self._was_covered: list[tuple[float, float, float, float]] = []
         self._repaint_timer: Timer | None = None
 
     # -- the surface -------------------------------------------------------------
@@ -74,10 +82,11 @@ class CanvasWidget(Widget, can_focus=True):
     def covered(self) -> list[tuple[float, float, float, float]]:
         """What is in front of the picture, as fractions of it."""
         area, found = self.content_region, []
-        # Front to back, so what comes before the canvas is in front of it.
-        for widget, where in self.screen._compositor.layers:
-            if widget is self:
-                break
+        for widget in self._widgets_in_front():
+            try:
+                where = self.screen.find_widget(widget)
+            except NoWidget:  # not displayed
+                continue
             part = where.region.intersection(where.clip).intersection(area)
             if part and widget.visible:
                 found.append(
@@ -89,6 +98,18 @@ class CanvasWidget(Widget, can_focus=True):
                     )
                 )
         return found
+
+    def _widgets_in_front(self) -> Iterator[Widget]:
+        """Those in other layers of the screen: open lists and messages.
+
+        The layout is the lowest layer, and nothing in it overlaps.
+        """
+        mine = {
+            child.layer for child in self.screen.children if child in self.ancestors
+        }
+        for child in self.screen.children:
+            if child is not self and child.layer not in mine:
+                yield from child.walk_children(with_self=True)
 
     def write(self, text: str) -> None:
         """Write *text* to the terminal, in turn with Textual's output."""
@@ -129,8 +150,15 @@ class CanvasWidget(Widget, can_focus=True):
             text = " " * width
         return Strip([Segment(text, style)], width)
 
-    def painted(self, update: object) -> None:
-        """Send the picture again if *update* changed where or what of it is seen."""
+    def painted(self, holes: bool) -> None:
+        """Send the picture again if a repaint changed where or what of it is seen.
+
+        Parameters
+        ----------
+        holes : bool
+            Cells of a picture above the text were painted, so something that
+            was in front of one may have gone.
+        """
         if self.canvas.surface is not self:
             return
         if self.place() != self._shown_at:
@@ -138,17 +166,13 @@ class CanvasWidget(Widget, can_focus=True):
             self._shown_at = self.place()
             if not resized:  # else `on_resize` does it
                 self.canvas.send_again()
-        elif self.link.settings.layer == "above" and self._is_hit(update):
-            self.canvas.send_again()
-
-    def _is_hit(self, update: object) -> bool:
-        area = self.content_region
-        if isinstance(update, ChopsUpdate):
-            return any(
-                area.y <= y < area.bottom and left < area.right and right > area.x
-                for y, left, right in update.spans
-            )
-        return isinstance(update, LayoutUpdate) and update.region.overlaps(area)
+        elif self.link.settings.layer == "above":
+            covered = self.covered()
+            # What opens in front of a picture paints no holes, but has to be
+            # cut out of it.
+            if holes or covered != self._was_covered:
+                self.canvas.send_again()
+            self._was_covered = covered
 
     def on_mount(self) -> None:
         self._viewer_app = self.app

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 from typing import TYPE_CHECKING
 
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
@@ -13,7 +14,7 @@ from cellier.gui.terminal._canvas_widget import CanvasWidget
 from cellier.gui.terminal._row import heading
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from textual.widget import Widget
 
@@ -27,11 +28,20 @@ def dock_columns(pixels: int | None) -> int:
     return round(DOCK_COLUMNS * (pixels or DOCK_MIN_WIDTH) / DOCK_MIN_WIDTH)
 
 
-def _holds_canvas(widget: Widget) -> bool:
-    """Whether *widget*, not in an app yet, is or holds a canvas."""
-    if isinstance(widget, CanvasWidget):
-        return True
-    return any(_holds_canvas(child) for child in widget._pending_children)
+#: Marks a container that holds a canvas.  Textual tells the children of a
+#: widget only once it is in an app.
+_HOLDS_CANVAS = "holds-canvas"
+
+
+def _mark(container: Container, items: Iterable[Widget | None]) -> bool:
+    """Note whether one of *items*, which go into *container*, is or holds a canvas."""
+    holds = any(
+        isinstance(item, CanvasWidget) or item.has_class(_HOLDS_CANVAS)
+        for item in items
+        if item is not None
+    )
+    container.set_class(holds, _HOLDS_CANVAS)
+    return holds
 
 
 class TextualHost:
@@ -51,8 +61,7 @@ class TextualHost:
         return getattr(widget, "widget", widget)
 
     def _size(self, container: Container, items: Sequence[Widget]) -> Container:
-        fills = any(_holds_canvas(item) for item in items)
-        container.styles.height = "1fr" if fills else "auto"
+        container.styles.height = "1fr" if _mark(container, items) else "auto"
         return container
 
     def stack(
@@ -85,6 +94,7 @@ class TextualHost:
         above = [heading(title)] if title else []
         column = Vertical(*above, *widgets)
         column.styles.height = "auto"
+        _mark(column, widgets)
         return column
 
     def live_slot(self) -> TextualSlot:
@@ -133,6 +143,7 @@ class TextualHost:
             column.append(item)
         root = Vertical(*column)
         root.styles.height = "1fr"
+        _mark(root, (center, *docks.values()))
         return root
 
     def present(self, root: Widget) -> Widget:
@@ -148,9 +159,12 @@ class _SlotColumn(Vertical):
         self.styles.height = "auto"
         self.waiting: list[Widget] = []
         self.is_composed = False
+        #: The app's, for changes that come from outside it.
+        self.context = contextvars.Context()
 
     def compose(self):
         self.is_composed = True
+        self.context = contextvars.copy_context()
         yield from self.waiting
         self.waiting = []
 
@@ -173,8 +187,7 @@ class TextualSlot:
     def set(self, widgets: Sequence[object], *, placeholder: str | None = None) -> None:
         wanted = [self._host.leaf(widget) for widget in widgets]
         if self.root.is_composed:
-            with self.root.app._context():
-                self._show(wanted, placeholder)
+            self.root.context.copy().run(self._show, wanted, placeholder)
         else:
             self._show(wanted, placeholder)
 

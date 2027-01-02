@@ -37,6 +37,23 @@ def ready():
         print("printed while open")
 
 
+if mode in ("message", "raises", "raises, renamed"):
+    import cellier.gui.terminal._app as app_module
+
+    class ActingApp(app_module.ViewerApp):
+        def on_mount(self):
+            self.set_timer(2.0, self.act)
+
+        def act(self):
+            if mode != "message":
+                raise ValueError("from a timer")
+            self.notify("a message", timeout=2.0)
+
+    if mode == "raises, renamed":
+        # As if Textual called its private method something else.
+        del app_module.ViewerApp._handle_exception
+    app_module.ViewerApp = ActingApp
+
 print(f"PID {os.getpid()}", flush=True)
 try:
     run_terminal(viewer, layout, on_ready=ready)

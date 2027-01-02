@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import sys
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from rich.console import ColorSystem
-from textual._compositor import CompositorUpdate
+from rich.console import Console
 from textual.app import App
 from textual.containers import Horizontal
 from textual.filter import Monochrome
 from textual.widgets import Button, Static
 
-from cellier.gui.terminal._canvas_widget import CanvasWidget, skip_holes
+from cellier.gui.terminal._canvas_widget import CanvasWidget
 from cellier.gui.terminal._choices import LIST_LAYER
 from cellier.gui.terminal._dims_panel import TOGGLE_CLASS
 from cellier.gui.terminal._driver import TerminalDriver
@@ -24,8 +24,9 @@ from cellier.gui.terminal._row import ButtonRow
 from cellier.gui.terminal._theme import THEME_NAME, terminal_theme
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
+    from textual.filter import LineFilter
     from textual.widget import Widget
 
     from cellier.gui.terminal._link import TerminalLink
@@ -103,6 +104,10 @@ class ViewerApp(App):
     ) -> None:
         super().__init__(driver_class=TerminalDriver)
         self.link = link
+        #: The driver, which sets this.  None in a test without a terminal.
+        self.terminal: TerminalDriver | None = None
+        #: The driver was given cells of a picture above the text to paint.
+        self.painted_holes = False
         #: What ended the app, if something went wrong.
         self.error: BaseException | None = None
         #: Ctrl+C ended it.
@@ -113,10 +118,25 @@ class ViewerApp(App):
         self._looked_at = time.monotonic()
         self._leaving_since: float | None = None
         self._task_factory: Any = None
+        self._streams: tuple[Any, Any] | None = None
         # Guessed from TERM, COLORTERM and NO_COLOR, which may be those of
         # another terminal and which ssh mostly does not pass on.
-        self.console._color_system = ColorSystem.TRUECOLOR
-        self._filters = [f for f in self._filters if not isinstance(f, Monochrome)]
+        # Otherwise as Textual makes it.
+        self.console = Console(
+            color_system="truecolor",
+            no_color=False,
+            file=io.StringIO(),
+            markup=True,
+            highlight=False,
+            emoji=False,
+            legacy_windows=False,
+            force_terminal=True,
+            safe_box=False,
+            soft_wrap=False,
+        )
+        # Textual prints errors here; `run_on_terminal` raises them.
+        self._printed_errors = io.StringIO()
+        self.error_console = Console(file=self._printed_errors, highlight=False)
         self.register_theme(terminal_theme(link.answers.colors))
         self.theme = THEME_NAME
 
@@ -126,14 +146,15 @@ class ViewerApp(App):
         """Run until `close_app`, and raise what went wrong."""
         loop = asyncio.get_running_loop()
         self._task_factory = loop.get_task_factory()
-        # Textual would take every print() of the process, here the user's.
-        self._capture_stdout, self._capture_stderr = sys.stdout, sys.stderr
+        self._streams = sys.stdout, sys.stderr
         try:
             await self.run_async()
         finally:
             loop.set_task_factory(self._task_factory)
         if self.error is not None:
             raise self.error
+        if self.return_code:  # see `_handle_exception`
+            raise RuntimeError(f"Textual failed:\n{self._printed_errors.getvalue()}")
 
     def close_app(self) -> None:
         """End the app; the terminal is put back a moment later."""
@@ -162,14 +183,12 @@ class ViewerApp(App):
 
     def _handle_exception(self, error: Exception) -> None:
         # Textual would print a long traceback with local variables and return
-        # as if nothing had happened.
+        # as if nothing had happened.  This is the one private name of Textual
+        # that the viewer uses: nothing public tells the error.  Should Textual
+        # rename it, `run_on_terminal` still raises, with Textual's text.
         if self.error is None:
             self.error = error
-        self._return_code = 1
-        if self._exception is None:
-            self._exception = error
-            self._exception_event.set()
-        self._close_messages_no_wait()
+        self.panic()
 
     def report(self, error: BaseException) -> None:
         """Show that an edit failed; the viewer goes on."""
@@ -185,28 +204,25 @@ class ViewerApp(App):
     @property
     def mouse_in_pixels(self) -> bool:
         """Whether the mouse comes in pixels, and not in whole cells."""
-        driver = self._driver
-        return isinstance(driver, TerminalDriver) and driver.mouse_in_pixels
+        return self.terminal is not None and self.terminal.mouse_in_pixels
 
     def write_to_terminal(self, text: str) -> None:
         """Write *text* in turn with Textual's own output."""
-        thread = getattr(self._driver, "_writer_thread", None)
-        if thread is not None and thread.is_alive():
-            self._driver.write(text)
+        if self.terminal is not None and self.terminal.is_writing:
+            self.terminal.write(text)
         else:
             self.link.write(text)
 
-    def _display(self, screen: Any, renderable: Any) -> None:
-        # Private to Textual: everything it paints goes through here.
-        if not isinstance(renderable, CompositorUpdate):
-            super()._display(screen, renderable)
-            return
-        if self.link.settings.layer == "above":
-            render = renderable.render_segments
-            renderable.render_segments = lambda console: skip_holes(render(console))
-        super()._display(screen, renderable)
+    def post_display_hook(self) -> None:
+        """Textual has painted something: the pictures may have to follow."""
+        holes, self.painted_holes = self.painted_holes, False
         for widget in self.canvas_widgets:
-            widget.painted(renderable)
+            widget.painted(holes)
+
+    def get_line_filters(self) -> Sequence[LineFilter]:
+        """Textual's filters, without the one for ``NO_COLOR``."""
+        filters = super().get_line_filters()
+        return [f for f in filters if not isinstance(f, Monochrome)]
 
     # -- what it shows -----------------------------------------------------------
 
@@ -221,6 +237,10 @@ class ViewerApp(App):
         # Textual makes every new task of this loop run at once.  Cellier's
         # tasks, and those of the prompt, are written for the usual way.
         asyncio.get_running_loop().set_task_factory(self._task_factory)
+        # It also takes every print() of the process, here the user's.  At the
+        # end it puts back what was there before, which is the same.
+        if self._streams is not None:
+            sys.stdout, sys.stderr = self._streams
         try:
             root = self._build()
         except Exception as error:
@@ -249,8 +269,8 @@ class ViewerApp(App):
 
     def check_size(self) -> None:
         """Lay out again if the terminal has another size."""
-        if isinstance(self._driver, TerminalDriver) and self.is_running:
-            self._driver.check_size()
+        if self.terminal is not None and self.is_running:
+            self.terminal.check_size()
 
     def on_cell(self, width: int, height: int) -> None:
         """The terminal told the size of its cells."""
@@ -261,8 +281,8 @@ class ViewerApp(App):
 
     def resume(self) -> None:
         """The process was stopped and goes on: the terminal may be changed."""
-        if isinstance(self._driver, TerminalDriver) and self.is_running:
-            self._driver.set_modes()
+        if self.terminal is not None and self.is_running:
+            self.terminal.set_modes()
             self.action_redraw()
 
     def _look(self) -> None:

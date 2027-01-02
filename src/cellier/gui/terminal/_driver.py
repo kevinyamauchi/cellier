@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import queue
 import select
 import termios
 import threading
@@ -11,173 +13,209 @@ from codecs import getincrementaldecoder
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from textual import _xterm_parser, events
-from textual._xterm_parser import XTermParser
+from textual import events
 from textual.driver import Driver
-from textual.drivers._writer_thread import WriterThread
-from textual.drivers.linux_driver import LinuxDriver
 from textual.geometry import Size
 
+from cellier.gui.terminal._canvas_widget import has_holes, skip_holes
+from cellier.gui.terminal._keys import InputParser
 from cellier.gui.terminal._kitty import ASK_CELL, AnswerFilter
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from cellier.gui.terminal._app import ViewerApp
     from cellier.gui.terminal._link import TerminalLink
 
 #: How long the input thread waits at a time, and how long a cut off sequence
 #: may take to complete.
 _WAIT_S = 0.1
+#: Texts that wait for a slow terminal; then whoever writes waits too.
+_MOST_WAITING = 30
+
+# Another screen, no cursor, focus reports, unambiguous keys, no line wrap, and
+# a report of each new size.
+_START = "\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[>1u\x1b[?7l\x1b[?2048h"
+# The keys before the screen: each screen has its own.
+_STOP = "\x1b[?2048l\x1b[?7h\x1b[<u\x1b[?1049l\x1b[?25h\x1b[?1004l"
+# Presses, moves, and both with numbers of any size.
+_MOUSE = (1000, 1003, 1006)
+_MOUSE_IN_PIXELS = 1016
+# Whether the terminal can show all of a repaint at once.
+_ASK_SYNCHRONIZED = "\x1b[?2026$p"
 
 
-class TerminalDriver(LinuxDriver):
-    """Textual's Linux driver on a terminal of our choice.
+class TerminalDriver(Driver):
+    """A Textual driver on a terminal of our choice.
 
-    The stock one reads the process's own terminal and replaces its signal
-    handlers, which at an IPython prompt are the prompt's.  Owning the input
-    loop also gives a place to take out the answers to pictures.
+    Textual's own reads the process's terminal and replaces its signal handlers,
+    which at an IPython prompt are the prompt's.  Owning the input also gives a
+    place to take out the answers to pictures.
 
-    It uses private parts of Textual, so a new version of it may break this.
+    Only public names of Textual are used.
     """
 
     def __init__(
         self,
-        app: Any,
+        app: ViewerApp,
         *,
         debug: bool = False,
         mouse: bool = True,
         size: tuple[int, int] | None = None,
     ) -> None:
+        super().__init__(app, debug=debug, mouse=mouse, size=size)
+        self.viewer_app = app
+        app.terminal = self
         self.link: TerminalLink = app.link
-        # Textual reads LC_TERMINAL, which ssh passes on and which a Ghostty
-        # started from iTerm inherits; it then turns the pixel mouse off.
-        _xterm_parser.IS_ITERM = self.link.answers.name.startswith("iTerm")
-        # Not LinuxDriver's: it sets signal handlers.
-        Driver.__init__(self, app, debug=debug, mouse=mouse, size=size)
-        self._file, self.fileno, self.input_tty = self.link, self.link.fileno(), True
-        self.attrs_before = None
-        self.exit_event = threading.Event()
-        self._key_thread: threading.Thread | None = None
-        self._writer_thread: WriterThread | None = None
-        self._in_band_window_resize = self._mouse_pixels = False
-        self._must_signal_resume = False
+        self.loop = asyncio.get_running_loop()
+        #: Whether the mouse comes in pixels, and not in whole cells.
+        self.mouse_in_pixels = False
+        self.attrs_before: list[Any] | None = None
+        self._stop_reading = threading.Event()
+        self._reader: threading.Thread | None = None
+        self._writer: threading.Thread | None = None
+        self._texts: queue.Queue[str | None] = queue.Queue(_MOST_WAITING)
         # The window for which the terminal has told the size of a cell.
         self._window = self.link.window()
 
-    @property
-    def can_suspend(self) -> bool:
-        """False: Ctrl+Z stops the process, and here others run in it."""
-        return False
+    # -- size --------------------------------------------------------------------
 
-    @property
-    def mouse_in_pixels(self) -> bool:
-        """Whether the mouse comes in pixels, and not in whole cells."""
-        return self._mouse_pixels
-
-    def _get_terminal_size(self) -> tuple[int, int]:
+    def _post_size(self) -> None:
         rows, columns, *_ = self.link.size()
-        return columns, rows
+        size = Size(columns, rows)
+        if size != self.viewer_app.size or self._reader is None:
+            self.viewer_app.post_message(events.Resize(size, size))
 
     def check_size(self) -> None:
         """Tell the app when the terminal has another size than it thinks.
 
-        No signal says so: that goes to the terminal's own process.
+        No signal says so: that goes to the terminal's own process.  Some
+        terminals report it, and then this comes second.
         """
         if (window := self.link.window()) != self._window:
             self._window = window
             self.write(ASK_CELL)  # its font may have another size now
-        size = Size(*self._get_terminal_size())
-        if size != self._app.size:
-            self._app.post_message(events.Resize(size, size))
+        self._post_size()
+
+    # -- output ------------------------------------------------------------------
+
+    @property
+    def is_writing(self) -> bool:
+        """Whether `write` reaches the terminal."""
+        return self._writer is not None and self._writer.is_alive()
+
+    def write(self, data: str) -> None:
+        """Write *data* in turn, from a thread of its own."""
+        # Everything that Textual paints goes through here.
+        if self.link.settings.layer == "above" and has_holes(data):
+            self.viewer_app.painted_holes = True
+            data = skip_holes(data)
+        self._texts.put(data)
+
+    def _write_texts(self) -> None:
+        while (text := self._texts.get()) is not None:
+            self.link.write(text)
+
+    # -- start and end -----------------------------------------------------------
 
     def start_application_mode(self) -> None:
-        self._writer_thread = WriterThread(self.link)
-        self._writer_thread.start()
-        self.attrs_before = termios.tcgetattr(self.fileno)
-        size = Size(*self._get_terminal_size())
-        self._app.post_message(events.Resize(size, size))
+        """Take the terminal over."""
+        self._writer = threading.Thread(
+            target=self._write_texts, name="cellier-terminal-output", daemon=True
+        )
+        self._writer.start()
+        self.attrs_before = termios.tcgetattr(self.link.fileno())
+        self._post_size()
         self.set_modes()
-        self._key_thread = threading.Thread(
+        self._reader = threading.Thread(
             target=self._read_input, name="cellier-terminal-input", daemon=True
         )
-        self._key_thread.start()
-        self._request_terminal_sync_mode_support()
-        self._query_in_band_window_resize()
+        self._reader.start()
+        self.write(_ASK_SYNCHRONIZED)
 
     def set_modes(self) -> None:
         """Put the terminal in the state that the app needs."""
-        modes = termios.tcgetattr(self.fileno)
-        modes[ttymod.LFLAG] = self._patch_lflag(modes[ttymod.LFLAG])
-        modes[ttymod.IFLAG] = self._patch_iflag(modes[ttymod.IFLAG])
+        modes = termios.tcgetattr(self.link.fileno())
+        # Every key arrives at once, as it is, and is not shown.
+        modes[ttymod.LFLAG] &= ~(
+            termios.ECHO | termios.ICANON | termios.IEXTEN | termios.ISIG
+        )
+        modes[ttymod.IFLAG] &= ~(
+            termios.IXON | termios.IXOFF | termios.ICRNL | termios.INLCR | termios.IGNCR
+        )
         modes[ttymod.CC][termios.VMIN] = 1
-        termios.tcsetattr(self.fileno, termios.TCSANOW, modes)
-        # Another screen, no cursor, focus reports, unambiguous keys.
-        self.write("\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[>1u")
-        self._enable_mouse_support()
-        if self._has_pixels:
-            self.write("\x1b[?1016h")
-            self._mouse_pixels = True
-        self._disable_line_wrap()
-
-    @property
-    def _has_pixels(self) -> bool:
-        """Textual asks for pixels only where the size is reported in-band too.
-
-        VS Code does not do that, but it has the pixel mouse.  In tmux the
-        pixels would be those of the whole window.
-        """
+        termios.tcsetattr(self.link.fileno(), termios.TCSANOW, modes)
+        self.write(_START)
+        # In tmux the pixels would be those of the whole window.
         answers, layer = self.link.answers, self.link.settings.layer
-        return answers.mouse_in_pixels and layer != "cells"
+        self.mouse_in_pixels = answers.mouse_in_pixels and layer != "cells"
+        self._set_mouse(True)
+
+    def _set_mouse(self, on: bool) -> None:
+        modes = [*_MOUSE, _MOUSE_IN_PIXELS] if self.mouse_in_pixels else _MOUSE
+        self.write("".join(f"\x1b[?{mode}{'h' if on else 'l'}" for mode in modes))
+
+    def disable_input(self) -> None:
+        """Take no more keys and no mouse.  Safe to call more than once."""
+        if self._stop_reading.is_set():
+            return
+        self._set_mouse(False)
+        self._stop_reading.set()
+        if self._reader is not None:
+            self._reader.join(timeout=1)
+        # Mouse moves that were on their way would be typed at the shell.
+        with suppress(termios.error):
+            termios.tcflush(self.link.fileno(), termios.TCIFLUSH)
+
+    def stop_application_mode(self) -> None:
+        """Give the terminal back as it was."""
+        self.disable_input()
+        if self.attrs_before is not None:
+            with suppress(termios.error):  # the terminal is gone
+                termios.tcsetattr(
+                    self.link.fileno(), termios.TCSANOW, self.attrs_before
+                )
+        self.write(_STOP)
+
+    def close(self) -> None:
+        """Write what is left, and end the writer thread."""
+        if self.is_writing:
+            self._texts.put(None)
+            self._writer.join()
+
+    # -- input -------------------------------------------------------------------
+
+    def _call(self, callback: Callable[..., None], *args: Any) -> None:
+        """Call *callback* on the loop, from the input thread."""
+        with suppress(RuntimeError):  # the loop is closed
+            self.loop.call_soon_threadsafe(callback, *args)
 
     def _read_input(self) -> None:
-        def on_answer(number: int, message: str) -> None:
-            with suppress(RuntimeError):  # the loop is closed
-                self._loop.call_soon_threadsafe(self.link.on_answer, number, message)
-
-        def on_cell(width: int, height: int) -> None:
-            with suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(self._app.on_cell, width, height)
-
-        answers = AnswerFilter(on_answer, on_cell)
-        parser = XTermParser(self._debug)
+        file = self.link.fileno()
+        answers = AnswerFilter(
+            lambda number, message: self._call(self.link.on_answer, number, message),
+            lambda width, height: self._call(self.viewer_app.on_cell, width, height),
+        )
+        parser = InputParser()
         decode = getincrementaldecoder("utf-8")("replace").decode
-        while not self.exit_event.is_set():
-            text = ""
-            if select.select([self.fileno], [], [], _WAIT_S)[0]:
+        while not self._stop_reading.is_set():
+            found = []
+            if select.select([file], [], [], _WAIT_S)[0]:
                 try:
-                    data = os.read(self.fileno, 65536)
+                    data = os.read(file, 65536)
                 except BlockingIOError:
                     continue
                 except OSError:
                     data = b""
                 if not data:  # the terminal is gone
                     self.link.lost = True
-                    self._loop.call_soon_threadsafe(self._app.on_lost)
+                    self._call(self.viewer_app.on_lost)
                     return
-                text = answers.feed(decode(data))
+                parser.cell = self.link.size()[2:] if self.mouse_in_pixels else None
+                found = parser.feed(answers.feed(decode(data)))
             elif answers.held:
-                text = answers.release()  # the Escape key, mostly
-            if text:
-                if self._has_pixels:
-                    rows, columns, width, height = self.link.size()
-                    parser.mouse_pixels = True
-                    parser.terminal_size = columns, rows
-                    parser.terminal_pixel_size = columns * width, rows * height
-                for event in parser.feed(text):
-                    self.process_message(event)
-            for event in parser.tick():
+                found = parser.feed(answers.release())  # the Escape key, mostly
+            elif parser.held:
+                found = parser.release()
+            for event in found:
                 self.process_message(event)
-
-    def disable_input(self) -> None:
-        if self.exit_event.is_set():
-            return
-        self._disable_mouse_support()
-        if self._mouse_pixels:
-            self.write("\x1b[?1016l")
-        self.exit_event.set()
-        if self._key_thread is not None:
-            self._key_thread.join(timeout=1)
-        # A cache of Textual's keeps the parser, and by its last key the app and
-        # the viewer.  It is filled again as needed.
-        XTermParser._parse_extended_key.cache_clear()
-        # Mouse moves that were on their way would be typed at the shell.
-        with suppress(termios.error):
-            termios.tcflush(self.fileno, termios.TCIFLUSH)

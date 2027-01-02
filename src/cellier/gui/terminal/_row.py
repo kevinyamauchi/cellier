@@ -7,6 +7,7 @@ program at an exception in a handler.
 
 from __future__ import annotations
 
+import contextvars
 import math
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -37,8 +38,7 @@ def label_width(*labels: str) -> int:
 def discard(widget: Widget) -> None:
     """Take a closed control's widget out of the app, if it is in one."""
     if widget.is_attached and widget.app.is_running:
-        with widget.app._context():
-            widget.remove()
+        widget.remove()
 
 
 def heading(text: str) -> Static:
@@ -105,9 +105,12 @@ class GrowingColumn(Vertical):
         #: Those that are not mounted yet.
         self.waiting: list[Widget] = []
         self._composed = False
+        #: The app's context variables, once this is in it.
+        self.inside = contextvars.Context()
 
     def compose(self):
         self._composed = True
+        self.inside = contextvars.copy_context()
         yield from self.waiting
         self.waiting = []
 
@@ -124,8 +127,9 @@ class GrowingColumn(Vertical):
         if not self._composed:
             self.waiting += added
         elif added:
-            with self.app._context():
-                self.mount(*added)
+            # Textual finds the app in a context variable, and an edit may come
+            # from elsewhere: the prompt, or another app on the same loop.
+            self.inside.copy().run(self.mount, *added)
 
 
 def format_number(value: float, decimals: int | None = None) -> str:

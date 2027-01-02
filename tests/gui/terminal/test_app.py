@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import pytest
 from textual.containers import Vertical
+from textual.filter import Monochrome
 from textual.widgets import Static
 
 from cellier.convenience._terminal_host import TextualHost, dock_columns
@@ -16,7 +18,7 @@ from cellier.gui.terminal._app import ViewerApp
 from cellier.gui.terminal._canvas import Place, TextualTerminalRenderCanvas
 from cellier.gui.terminal._canvas_widget import CanvasWidget, skip_holes
 from cellier.gui.terminal._dims_panel import TerminalDimsControl
-from cellier.gui.terminal._row import ButtonRow, NumberRow
+from cellier.gui.terminal._row import ButtonRow, GrowingColumn, NumberRow, discard
 from cellier.gui.terminal._slider import SliderRow
 from tests.gui.terminal._fake_terminal import GHOSTTY, VSCODE, FakeLink, FakeTerminal
 
@@ -227,6 +229,49 @@ async def test_a_slot_swaps_what_it_shows_and_keeps_the_rest():
         assert shown() == [placeholder]
         assert rows[0] not in slot._held
         assert app.is_running
+
+
+async def test_widgets_change_from_outside_the_app():
+    """Such as an edit at the prompt, which does not run in the app's context."""
+    host = TextualHost(backend=object())
+    slot = host.live_slot()
+    rows = [Vertical(Static("a")), Vertical(ButtonRow("b", lambda: None))]
+    column = GrowingColumn(lambda at: Vertical(Static(str(at))))
+    slot.set(rows[:1])
+    outside = contextvars.Context()
+    async with running(lambda: host.stack([slot.root, column])) as (app, pilot):
+        outside.run(slot.set, rows)
+        outside.run(column.set_count, 2)
+        await pilot.pause()
+        assert rows[1].size.height > 0
+        assert len(column.children) == 2
+        outside.run(discard, rows[0])
+        outside.run(column.set_count, 1)
+        await pilot.pause()
+        assert not rows[0].is_attached
+        assert len(column.children) == 1
+        assert app.is_running
+
+
+def test_a_container_with_a_canvas_somewhere_in_it_takes_the_height():
+    canvas = TextualTerminalRenderCanvas()
+    host = TextualHost(backend=object())
+    docks = {"left": Static("left"), "right": None}
+    inner = host.assemble(host.stack([CanvasWidget(canvas)]), docks, [])
+    heights = [
+        str(host.stack([item]).styles.height)
+        for item in (host.grid([[inner, None]]), Static("text"))
+    ]
+    assert heights == ["1fr", "auto"]
+    canvas.close()
+
+
+async def test_colors_do_not_follow_this_process_s_variables(monkeypatch):
+    monkeypatch.setenv("NO_COLOR", "1")
+    async with running(Vertical) as (app, _pilot):
+        assert app.console.color_system == "truecolor"
+        assert not app.console.no_color
+        assert not any(isinstance(f, Monochrome) for f in app.get_line_filters())
 
 
 # -- the canvas --------------------------------------------------------------------

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import signal
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from cellier.convenience import Layout, Viewer, run_terminal
 from cellier.scene.dims import spatial_axes
@@ -178,6 +180,25 @@ def test_a_signal_that_ends_the_program_gives_the_terminal_back_first(start):
     assert "CLOSED" not in printed
 
 
+def test_a_message_over_a_picture_is_cut_out_while_it_is_there(start):
+    """In VS Code, where pictures lie over the text."""
+
+    def cut_out() -> list[int]:
+        found = []
+        for _, _, data in list(terminal.pictures):
+            picture = np.asarray(Image.open(io.BytesIO(data)).convert("RGBA"))
+            found.append(int((picture[..., 3] == 0).sum()))
+        return found
+
+    terminal = start("message", **VSCODE)
+    _opened(terminal)
+    assert set(cut_out()) == {0}
+    assert wait(lambda: cut_out()[-1] > 0), "the message is under the picture"
+    assert wait(lambda: cut_out()[-1] == 0), "its place stays empty"
+    terminal.type("q")
+    assert _ended(terminal)[0] == 0
+
+
 def test_what_is_printed_goes_to_a_file(start):
     terminal = start("prints")
     _opened(terminal)
@@ -197,6 +218,14 @@ def test_an_error_is_raised_after_the_terminal_is_back(start):
     printed = re.sub(r"\x1b\[[0-9;]*m", "", printed)
     last_line = printed.partition("EXIT")[0].strip().splitlines()[-1]
     assert last_line.startswith("TypeError: Cannot render 'object' as a center node")
+
+
+@pytest.mark.parametrize("mode", ["raises", "raises,\\ renamed"])
+def test_an_error_while_it_runs_is_raised_too(start, mode):
+    terminal = start(mode)
+    code, printed = _ended(terminal)
+    assert code == 1
+    assert "ValueError: from a timer" in re.sub(r"\x1b\[[0-9;]*m", "", printed)
 
 
 def test_the_last_answers_are_not_left_for_the_shell(start):
