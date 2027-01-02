@@ -196,26 +196,53 @@ def test_tmux_waits_longer_for_an_answer_while_a_viewer_is_open(tmux):
 
 
 @needs_tmux
-def test_the_last_viewer_gives_the_users_escape_time_back(tmux):
+def test_an_answer_right_behind_typing_is_not_pasted(tmux):
+    """Keys less than 1 ms apart are a paste to tmux, which no binding sees."""
+    server = tmux()
+    # As tmux 3.6 does everywhere, newer ones do so only for a terminal that
+    # does not mark what is pasted.
+    server("set", "-s", "terminal-overrides", "*:Enbp@")
+    outer = server.attach()
+    _open(server)
+    count = len(outer.pictures)
+    other = server("split-window", "-P", "-F", "#{pane_id}", "cat -v")
+    assert wait(lambda: len(outer.pictures) > count)
+    outer.settle()
+    keys = server("show-options", "-s", "user-keys")
+    number = re.findall(r"Gi=(\d+);OK", keys)[0]
+    for _ in range(5):
+        outer.type(f"abc\x1b_Gi={number};OK\x1b\\")
+        time.sleep(0.05)
+    assert wait(lambda: server.screen(other).count("abc") == 5)
+    assert server.screen(other) == "abc" * 5
+    _quit(server)
+    assert wait(lambda: server.traces() == [])
+    assert server("show-options", "-gv", "assume-paste-time") == "1"
+
+
+@needs_tmux
+def test_the_last_viewer_gives_the_users_options_back(tmux):
     server = tmux()
     server("set", "-s", "escape-time", "20")
+    server("set", "-g", "assume-paste-time", "3")
     second = server("split-window", "-P", "-F", "#{pane_id}", "cat")
     viewers = [TmuxPane(f"{server.folder}/s", p) for p in (server.pane, second)]
 
-    def waits() -> str:
-        return server("show-options", "-sv", "escape-time")
+    def options() -> tuple[str, str]:
+        escape = server("show-options", "-sv", "escape-time")
+        return escape, server("show-options", "-gv", "assume-paste-time")
 
     for viewer in viewers:
         viewer.open()
     viewers[0].close()
-    assert waits() == "500"
+    assert options() == ("500", "0")
     viewers[1].close()
-    assert waits() == "20"
+    assert options() == ("20", "3")
     # What the user sets meanwhile stays.
     viewers[0].open()
     server("set", "-s", "escape-time", "30")
     viewers[0].close()
-    assert waits() == "30"
+    assert options() == ("30", "3")
     assert server.traces() == []
 
 

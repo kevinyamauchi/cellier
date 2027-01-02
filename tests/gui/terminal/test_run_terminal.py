@@ -10,6 +10,7 @@ import struct
 import termios
 import time
 import zlib
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
@@ -25,14 +26,17 @@ VSCODE = {"name": "xterm.js(5.6.0)", "reads_memory": False}
 
 
 @pytest.fixture
-def start():
+def start(tmp_path):
     made = []
 
     def make(mode: str = "", **options) -> OuterTerminal:
         command = " ".join(python(SCRIPT, mode))
         # The shell shows the terminal's modes before and after, and the exit code.
         shell = f"echo M$(stty -g)M; {command}; echo EXIT $?; echo M$(stty -g)M"
-        made.append(OuterTerminal(["/bin/sh", "-c", shell], **options))
+        state = tmp_path / f"state {len(made)}"
+        env = {"CELLIER_TEST_STATE": str(state)}
+        made.append(OuterTerminal(["/bin/sh", "-c", shell], env=env, **options))
+        made[-1].state = state
         return made[-1]
 
     yield make
@@ -75,6 +79,18 @@ def _pid(terminal: OuterTerminal) -> int:
     return int(re.search(r"PID (\d+)", terminal.text)[1])
 
 
+def _why(terminal: OuterTerminal, since: float) -> str:
+    """What is known of a viewer whose picture does not come."""
+    came = [
+        (round(at - since, 2), zlib.crc32(data)) for at, _, data in terminal.pictures
+    ]
+    with suppress(ProcessLookupError):
+        os.kill(_pid(terminal), signal.SIGUSR2)
+        time.sleep(1)
+    state = terminal.state.read_text()
+    return f"pictures (seconds, checksum): {came[-8:]}\n{state}"
+
+
 def _next(terminal: OuterTerminal, action) -> bytes:
     """Do something that changes the picture; return the settled one."""
     count = len(terminal.pictures)
@@ -86,12 +102,13 @@ def _next(terminal: OuterTerminal, action) -> bytes:
 def _switch(terminal: OuterTerminal, to: str) -> bytes:
     """Press the key for the other view; return its settled picture."""
     at, other = len(terminal.text), "3D" if to == "2D" else "2D"
-    before = terminal.pictures[-1][2]
+    before, since = terminal.pictures[-1][2], time.monotonic()
     terminal.type("d")
     assert wait(lambda: f"Switch to {other}" in terminal.text[at:])
     # On a slow machine the button changes long before the picture does, and
     # late pictures of the view before may still come.
-    assert wait(lambda: terminal.pictures[-1][2] != before, 20), "the same picture"
+    changed = wait(lambda: terminal.pictures[-1][2] != before, 20)
+    assert changed, _why(terminal, since)
     return terminal.settle()
 
 

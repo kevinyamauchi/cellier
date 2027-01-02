@@ -1,8 +1,10 @@
 """The program that `test_run_terminal.py` runs: a small image in a viewer."""
 
 import asyncio
+import faulthandler
 import gc
 import os
+import signal
 import sys
 import time
 import weakref
@@ -30,6 +32,19 @@ layout = Layout.single(object() if mode == "fails" else center)
 
 def position():
     return viewer.scene.dims.selection.slice_indices[0]
+
+
+def tell_state(*_):
+    """What the canvas is waiting for, for a test that waits in vain."""
+    state = vars(center.canvas_view.widget).items()
+    print({k: v for k, v in state if k != "_frame"}, file=state_file, flush=True)
+
+
+if "CELLIER_TEST_STATE" in os.environ:
+    state_file = open(os.environ["CELLIER_TEST_STATE"], "w")
+    signal.signal(signal.SIGUSR2, tell_state)
+    # The stacks come first, and also if Python itself is stuck.
+    faulthandler.register(signal.SIGUSR2, file=state_file, chain=True)
 
 
 def ready():

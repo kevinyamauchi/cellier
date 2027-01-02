@@ -144,10 +144,11 @@ tmux has to run on the same machine as cellier: connect first, then start tmux.
 The mouse then moves in steps of one character cell, so painting is coarse.
 Inside tmux in VS Code's terminal the viewer refuses to start.
 
-While a viewer is open, tmux's `escape-time` is at least 500 ms, and your own
-value comes back when the last viewer closes. With less, tmux can type the
-terminal's answers to the pictures into your prompt. Until then the Escape key
-takes that long to reach the programs in that tmux, such as vim.
+While a viewer is open, tmux's `escape-time` is at least 500 ms and its
+`assume-paste-time` is 0. Otherwise tmux can type the terminal's answers to the
+pictures into your prompt. The Escape key then takes up to that long to reach
+the programs in that tmux, such as vim. Your own values come back when the last
+viewer closes.
 
 ## If something is wrong
 

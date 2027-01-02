@@ -13,9 +13,14 @@ An answer can reach tmux in two pieces, and it types the first at once unless
 that is a key too.  So the beginnings of an answer are also keys, bound to
 nothing, and make tmux wait for the rest.
 
-It waits for its `escape-time`, which is 10 ms since tmux 3.5: too short on a
-busy machine, and the rest is typed.  While a viewer is open it is therefore at
-least `_WAIT_MS`.  The last viewer that closes puts it back.
+Two options of tmux would still let an answer be typed, so they are changed
+while a viewer is open, and the last one that closes puts them back:
+
+- `escape-time` is how long it waits for the rest.  Since tmux 3.5 that is 10 ms,
+  too short on a busy machine.
+- `assume-paste-time`: keys that follow each other faster than this, 1 ms, count
+  as pasted and go to the active pane as they are.  An answer right behind a few
+  typed letters or turns of the wheel would go with them.
 
 Those keys are set in the tmux server and outlive a killed viewer.  Each viewer
 notes them in tmux with its process id, and the next one removes what dead ones
@@ -37,8 +42,8 @@ _NOTE = "@cellier-"
 #: How long tmux waits for the rest of an answer.  tmux itself waits this long
 #: when it expects one, and it was the default before tmux 3.5.
 _WAIT_MS = 500
-#: Where the user's `escape-time` is kept meanwhile.
-_USERS_WAIT = f"{_NOTE}escape-time"
+#: The options that a viewer changes, and where tmux has them.
+_OPTIONS = {"escape-time": "-s", "assume-paste-time": "-g"}
 #: Keys that go into one tmux command, whose length tmux limits to 16 kB.
 _AT_ONCE = 60
 
@@ -163,10 +168,11 @@ class TmuxPane:
         self._passthrough = self.run("show-options", "-pqv", *option)
         self.run("set-option", "-p", *option, "on")
         self._write_note()
-        users = self.run("show-options", "-sv", "escape-time")
-        if int(users) < _WAIT_MS:
-            self.run("set-option", "-s", _USERS_WAIT, users)
-            self.run("set-option", "-s", "escape-time", str(_WAIT_MS))
+        for name, where in _OPTIONS.items():
+            users = self.run("show-options", f"{where}v", name)
+            if (ours := _ours(name, users)) != users:
+                self.run("set-option", "-s", f"{_NOTE}{name}", users)
+                self.run("set-option", where, name, ours)
 
     def route(self, numbers: list[int]) -> None:
         """Send the terminal's answers to *numbers* to this pane."""
@@ -234,7 +240,7 @@ class TmuxPane:
         else:
             self.run("set-option", "-pu", *option, check=False)
         self.run("set-option", "-su", self._note, check=False)
-        _restore_wait(self)
+        _restore_options(self)
 
     def _user_keys(self) -> str:
         return self.run("show-options", "-s", "user-keys", check=False)
@@ -328,17 +334,24 @@ def _notes(tmux: TmuxPane) -> list[tuple[str, str, str, str]]:
     )
 
 
-def _restore_wait(tmux: TmuxPane) -> None:
-    """Give the user's `escape-time` back, once no viewer is left."""
+def _ours(name: str, users: str) -> str:
+    """What an option has to be while a viewer is open."""
+    return str(max(int(users), _WAIT_MS)) if name == "escape-time" else "0"
+
+
+def _restore_options(tmux: TmuxPane) -> None:
+    """Give the user's options back, once no viewer is left."""
     if _notes(tmux):
         return
-    users = tmux.run("show-options", "-sqv", _USERS_WAIT, check=False)
-    if not users:
-        return
-    # Unless the user has changed it meanwhile.
-    if tmux.run("show-options", "-sv", "escape-time", check=False) == str(_WAIT_MS):
-        tmux.run("set-option", "-s", "escape-time", users, check=False)
-    tmux.run("set-option", "-su", _USERS_WAIT, check=False)
+    for name, where in _OPTIONS.items():
+        users = tmux.run("show-options", "-sqv", f"{_NOTE}{name}", check=False)
+        if not users:
+            continue
+        # Unless the user has changed it meanwhile.
+        now = tmux.run("show-options", f"{where}v", name, check=False)
+        if now == _ours(name, users):
+            tmux.run("set-option", where, name, users, check=False)
+        tmux.run("set-option", "-su", f"{_NOTE}{name}", check=False)
 
 
 def remove_left_over(tmux: TmuxPane) -> int:
@@ -352,7 +365,7 @@ def remove_left_over(tmux: TmuxPane) -> int:
         tmux.run("set-option", "-su", f"{_NOTE}{pid}-{number}", check=False)
         count += 1
     if count:
-        _restore_wait(tmux)
+        _restore_options(tmux)
     return count
 
 

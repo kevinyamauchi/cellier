@@ -158,7 +158,9 @@ def test_cells_that_take_long(beside):
     assert len(pane.pictures) - count >= 3
 
     def scroll_during(code: str) -> int:
-        both.shell.type(f"{code}\r")
+        began = both.shell.text.count("cellbegan")
+        both.shell.type(f"print('cell' 'began'); {code}\r")
+        assert wait(lambda: both.shell.text.count("cellbegan") > began)
         time.sleep(0.4)
         count = len(pane.pictures)
         for _ in range(5):
@@ -167,10 +169,10 @@ def test_cells_that_take_long(beside):
         time.sleep(0.4)
         return len(pane.pictures) - count
 
-    assert scroll_during("import time; time.sleep(1.5)") == 0
+    assert scroll_during("import time; time.sleep(3)") == 0
     prompt.run("1")
     pane.settle()
-    assert scroll_during("import asyncio; await asyncio.sleep(1.5)") > 0
+    assert scroll_during("import asyncio; await asyncio.sleep(3)") > 0
     prompt.run("1")
 
     # Pressed while the cell runs: a moment earlier the prompt would take it.
