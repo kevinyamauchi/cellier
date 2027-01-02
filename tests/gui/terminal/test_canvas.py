@@ -251,6 +251,23 @@ async def test_a_frame_drawn_when_the_answers_stop_is_sent_later():
     shown.canvas.close()
 
 
+@pytest.mark.parametrize("answers", [GHOSTTY, GHOSTTY_OVER_SSH])
+async def test_a_frame_drawn_while_the_viewer_closes_is_not_sent(answers):
+    """Its answer would come when nobody takes it, and be typed at the prompt."""
+    shown = Shown(answers).attach()
+    shown.state = "settled"
+    await until(lambda: shown.canvas.traffic.shown and shown.is_exact())
+    await until(lambda: not shown.canvas.finish())
+    count = len(shown.terminal.received)
+    frame = shown.frame.copy()
+    frame[..., 2] = 99
+    shown.canvas._rc_present_bitmap(data=frame, format="rgba-u8")
+    await asyncio.sleep(0.2)
+    assert len(shown.terminal.received) == count
+    assert not shown.canvas.finish()
+    shown.canvas.close()
+
+
 async def test_a_late_answer_is_enough():
     shown = Shown(answering=False).attach()
     await until(lambda: shown.terminal.questions >= 1)

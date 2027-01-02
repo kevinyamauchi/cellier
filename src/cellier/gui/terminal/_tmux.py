@@ -13,6 +13,10 @@ An answer can reach tmux in two pieces, and it types the first at once unless
 that is a key too.  So the beginnings of an answer are also keys, bound to
 nothing, and make tmux wait for the rest.
 
+It waits for its `escape-time`, which is 10 ms since tmux 3.5: too short on a
+busy machine, and the rest is typed.  While a viewer is open it is therefore at
+least `_WAIT_MS`.  The last viewer that closes puts it back.
+
 Those keys are set in the tmux server and outlive a killed viewer.  Each viewer
 notes them in tmux with its process id, and the next one removes what dead ones
 left.
@@ -30,6 +34,11 @@ LIMIT = 900_000
 #: tmux has 1000 keys for users.  The low ones may be taken by the user.
 _SLOTS = range(100, 1000)
 _NOTE = "@cellier-"
+#: How long tmux waits for the rest of an answer.  tmux itself waits this long
+#: when it expects one, and it was the default before tmux 3.5.
+_WAIT_MS = 500
+#: Where the user's `escape-time` is kept meanwhile.
+_USERS_WAIT = f"{_NOTE}escape-time"
 #: Keys that go into one tmux command, whose length tmux limits to 16 kB.
 _AT_ONCE = 60
 
@@ -153,6 +162,11 @@ class TmuxPane:
         option = ("-t", self.pane, "allow-passthrough")
         self._passthrough = self.run("show-options", "-pqv", *option)
         self.run("set-option", "-p", *option, "on")
+        self._write_note()
+        users = self.run("show-options", "-sv", "escape-time")
+        if int(users) < _WAIT_MS:
+            self.run("set-option", "-s", _USERS_WAIT, users)
+            self.run("set-option", "-s", "escape-time", str(_WAIT_MS))
 
     def route(self, numbers: list[int]) -> None:
         """Send the terminal's answers to *numbers* to this pane."""
@@ -220,6 +234,7 @@ class TmuxPane:
         else:
             self.run("set-option", "-pu", *option, check=False)
         self.run("set-option", "-su", self._note, check=False)
+        _restore_wait(self)
 
     def _user_keys(self) -> str:
         return self.run("show-options", "-s", "user-keys", check=False)
@@ -304,21 +319,40 @@ def _remove_keys(tmux: TmuxPane, slots) -> None:
     tmux._run_all(commands, check=False)
 
 
-def remove_left_over(tmux: TmuxPane) -> int:
-    """Remove what killed viewers left in this tmux server; return how many."""
-    notes = re.findall(
+def _notes(tmux: TmuxPane) -> list[tuple[str, str, str, str]]:
+    """Process id, pane number, pane and key slots of each noted viewer."""
+    return re.findall(
         rf'^{_NOTE}(\d+)-(\d+) "?(%\d+) ?([\d,]*)"?$',
         tmux.run("show-options", "-s", check=False),
         re.M,
     )
+
+
+def _restore_wait(tmux: TmuxPane) -> None:
+    """Give the user's `escape-time` back, once no viewer is left."""
+    if _notes(tmux):
+        return
+    users = tmux.run("show-options", "-sqv", _USERS_WAIT, check=False)
+    if not users:
+        return
+    # Unless the user has changed it meanwhile.
+    if tmux.run("show-options", "-sv", "escape-time", check=False) == str(_WAIT_MS):
+        tmux.run("set-option", "-s", "escape-time", users, check=False)
+    tmux.run("set-option", "-su", _USERS_WAIT, check=False)
+
+
+def remove_left_over(tmux: TmuxPane) -> int:
+    """Remove what killed viewers left in this tmux server; return how many."""
     count = 0
-    for pid, number, pane, slots in notes:
+    for pid, number, pane, slots in _notes(tmux):
         if _alive(int(pid)):
             continue
         _remove_keys(tmux, [int(slot) for slot in slots.split(",") if slot])
         tmux.run("set-option", "-pu", "-t", pane, "allow-passthrough", check=False)
         tmux.run("set-option", "-su", f"{_NOTE}{pid}-{number}", check=False)
         count += 1
+    if count:
+        _restore_wait(tmux)
     return count
 
 

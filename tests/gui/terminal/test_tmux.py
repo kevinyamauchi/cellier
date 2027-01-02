@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from cellier.gui.terminal._tmux import ROW_MARKS, placeholder_cells
+from cellier.gui.terminal._tmux import ROW_MARKS, TmuxPane, placeholder_cells
 from tests.gui.terminal._program import python, wait
 from tests.gui.terminal._tmux import COLUMNS, ROWS, Tmux
 
@@ -166,6 +166,60 @@ def test_an_answer_in_two_pieces_is_not_typed(tmux):
 
 
 @needs_tmux
+def test_tmux_waits_longer_for_an_answer_while_a_viewer_is_open(tmux):
+    """Its own 10 ms are too short for the rest of an answer on a busy machine."""
+    server = tmux()
+
+    def waits() -> str:
+        return server("show-options", "-sv", "escape-time")
+
+    server("set", "-s", "escape-time", "10")
+    outer = server.attach()
+    _open(server)
+    assert waits() == "500"
+    count = len(outer.pictures)
+    other = server("split-window", "-P", "-F", "#{pane_id}", "cat -v")
+    assert wait(lambda: len(outer.pictures) > count)
+    outer.settle()
+    keys = server("show-options", "-s", "user-keys")
+    number = re.findall(r"Gi=(\d+);OK", keys)[0]
+    answer = f"\x1b_Gi={number};OK\x1b\\"
+    for end in (1, 2, 9, len(answer) - 1):
+        outer.type(answer[:end])
+        time.sleep(0.05)
+        outer.type(answer[end:])
+        time.sleep(0.05)
+        assert server.screen(other) == "", f"cut after {answer[:end]!r}"
+    _quit(server)
+    assert wait(lambda: server.traces() == [])
+    assert waits() == "10"
+
+
+@needs_tmux
+def test_the_last_viewer_gives_the_users_escape_time_back(tmux):
+    server = tmux()
+    server("set", "-s", "escape-time", "20")
+    second = server("split-window", "-P", "-F", "#{pane_id}", "cat")
+    viewers = [TmuxPane(f"{server.folder}/s", p) for p in (server.pane, second)]
+
+    def waits() -> str:
+        return server("show-options", "-sv", "escape-time")
+
+    for viewer in viewers:
+        viewer.open()
+    viewers[0].close()
+    assert waits() == "500"
+    viewers[1].close()
+    assert waits() == "20"
+    # What the user sets meanwhile stays.
+    viewers[0].open()
+    server("set", "-s", "escape-time", "30")
+    viewers[0].close()
+    assert waits() == "30"
+    assert server.traces() == []
+
+
+@needs_tmux
 def test_a_hidden_pane_gets_its_picture_when_it_is_seen(tmux):
     server = tmux()
     outer = server.attach()
@@ -183,6 +237,7 @@ def test_a_hidden_pane_gets_its_picture_when_it_is_seen(tmux):
 @needs_tmux
 def test_the_next_viewer_cleans_up_after_a_killed_one(tmux):
     server = tmux()
+    users_wait = server("show-options", "-sv", "escape-time")
     server.attach()
     _open(server)
     shell = server("display-message", "-p", "-t", server.pane, "#{pane_pid}")
@@ -197,6 +252,7 @@ def test_the_next_viewer_cleans_up_after_a_killed_one(tmux):
     _open(server)
     _quit(server)
     assert server.traces() == []
+    assert server("show-options", "-sv", "escape-time") == users_wait
 
 
 @needs_tmux

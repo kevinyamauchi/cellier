@@ -395,7 +395,9 @@ class TextualTerminalRenderCanvas(BaseRenderCanvas):
     def _send(self, *, exact: bool) -> None:
         """Send the last frame, unless the terminal has it like this already."""
         surface, frame = self._surface, self._frame
-        if surface is None or frame is None:
+        # It may have been drawn while the viewer began to close.  Nobody would
+        # wait for its answer.
+        if surface is None or frame is None or self._is_leaving:
             return
         if self._is_sent and not self._again and (self._is_exact or not exact):
             return
