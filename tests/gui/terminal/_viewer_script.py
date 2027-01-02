@@ -41,12 +41,17 @@ if mode in ("message", "raises", "raises, renamed"):
     import cellier.gui.terminal._app as app_module
 
     class ActingApp(app_module.ViewerApp):
+        # The test presses it once the picture is there.
+        BINDINGS = [("m", "message", "Message")]  # noqa: RUF012
+
         def on_mount(self):
-            self.set_timer(2.0, self.act)
+            if mode != "message":
+                self.set_timer(2.0, self.act)
 
         def act(self):
-            if mode != "message":
-                raise ValueError("from a timer")
+            raise ValueError("from a timer")
+
+        def action_message(self):
             self.notify("a message", timeout=2.0)
 
     if mode == "raises, renamed":

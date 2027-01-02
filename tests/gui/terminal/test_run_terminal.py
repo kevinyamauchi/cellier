@@ -86,9 +86,12 @@ def _next(terminal: OuterTerminal, action) -> bytes:
 def _switch(terminal: OuterTerminal, to: str) -> bytes:
     """Press the key for the other view; return its settled picture."""
     at, other = len(terminal.text), "3D" if to == "2D" else "2D"
-    _next(terminal, lambda: terminal.type("d"))
-    # On a slow machine that was a late picture of the view before.
+    before = terminal.pictures[-1][2]
+    terminal.type("d")
     assert wait(lambda: f"Switch to {other}" in terminal.text[at:])
+    # On a slow machine the button changes long before the picture does, and
+    # late pictures of the view before may still come.
+    assert wait(lambda: terminal.pictures[-1][2] != before, 20), "the same picture"
     return terminal.settle()
 
 
@@ -193,7 +196,8 @@ def test_a_message_over_a_picture_is_cut_out_while_it_is_there(start):
     terminal = start("message", **VSCODE)
     _opened(terminal)
     assert set(cut_out()) == {0}
-    assert wait(lambda: cut_out()[-1] > 0), "the message is under the picture"
+    terminal.type("m")
+    assert wait(lambda: any(cut_out())), "the message is under the picture"
     assert wait(lambda: cut_out()[-1] == 0), "its place stays empty"
     terminal.type("q")
     assert _ended(terminal)[0] == 0
